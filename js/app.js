@@ -144,7 +144,7 @@ const state = {
    ========================================================================== */
 function ensureWorker() {
   if (state.worker) return state.worker;
-  const w = new Worker(new URL('./tts-worker.js?v=4', import.meta.url), { type: 'module' });
+  const w = new Worker(new URL('./tts-worker.js?v=5', import.meta.url), { type: 'module' });
   w.addEventListener('message', (e) => {
     const { type, data } = e.data || {};
     if (type === 'load:status') {

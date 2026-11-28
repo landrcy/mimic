@@ -20,7 +20,7 @@ const MODELS = {
     label: 'Studio HD (100M)',
     baseUrl: 'https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04',
     kind: 'hd100',
-    maxVoiceSec: 36,
+    maxVoiceSec: 30,
     files: [
       { key: 'bundle', name: 'bundle.json', bytes: 25000 },
       { key: 'bos', name: 'bos_before_voice.npy', bytes: 4200 },
@@ -346,28 +346,53 @@ async function encodeSpeaker({ id, audioBuffer }) {
   const raw = new Float32Array(audioBuffer);
   const maxSamples = Math.min(raw.length, 24000 * cfg.maxVoiceSec);
   const frameSize = bundle.frame_size || bundle.samples_per_frame || 1920;
-  const paddedLen = Math.max(frameSize, Math.ceil(maxSamples / frameSize) * frameSize);
-  const audio = new Float32Array(paddedLen);
-  audio.set(raw.subarray(0, maxSamples), 0);
 
+  // Encode in safe 8-second chunks (100 frames) to prevent 32-bit WASM OOM
+  // and quadratic O(T^2) attention slowdowns on 15-30s voice clips!
+  const chunkSamples = 24000 * 8; // exact multiple of 1920 (100 frames)
   const inName = sessions.encoder.inputNames[0];
   const outName = sessions.encoder.outputNames[0];
-  const out = await sessions.encoder.run({ [inName]: new ort.Tensor('float32', audio, [1, 1, paddedLen]) });
-  const cond = out[outName]; // [1, T_v, dim]
-  const condData = cond.data;
-  const tv = cond.dims[1];
-  const dim = cond.dims[2];
+
+  const pieces = [];
+  let totalTv = 0;
+  let dim = 0;
+
+  for (let offset = 0; offset < maxSamples; offset += chunkSamples) {
+    const end = Math.min(maxSamples, offset + chunkSamples);
+    const sliceLen = end - offset;
+    // Skip tiny trailing slivers (< 0.4s) if we already have at least one chunk
+    if (pieces.length > 0 && sliceLen < 24000 * 0.4) break;
+
+    const paddedLen = Math.max(frameSize, Math.ceil(sliceLen / frameSize) * frameSize);
+    const chunkAudio = new Float32Array(paddedLen);
+    chunkAudio.set(raw.subarray(offset, end), 0);
+
+    const out = await sessions.encoder.run({
+      [inName]: new ort.Tensor('float32', chunkAudio, [1, 1, paddedLen]),
+    });
+    const cond = out[outName]; // [1, T_i, dim]
+    const ti = cond.dims[1];
+    dim = cond.dims[2];
+    pieces.push(new Float32Array(cond.data));
+    totalTv += ti;
+    try { cond.dispose?.(); } catch (_) {}
+  }
 
   let combined;
   let totalFrames;
+  let writeOff = 0;
   if (bundle.insert_bos_before_voice && bosBeforeVoice) {
-    totalFrames = 1 + tv;
+    totalFrames = 1 + totalTv;
     combined = new Float32Array(totalFrames * dim);
     combined.set(bosBeforeVoice.subarray(0, dim), 0);
-    combined.set(condData, dim);
+    writeOff = dim;
   } else {
-    totalFrames = tv;
-    combined = new Float32Array(condData);
+    totalFrames = totalTv;
+    combined = new Float32Array(totalFrames * dim);
+  }
+  for (const p of pieces) {
+    combined.set(p, writeOff);
+    writeOff += p.length;
   }
 
   speakerCache.set(cacheKey, { data: combined, frames: totalFrames, dim });
@@ -591,32 +616,49 @@ async function generateChunk({ requestId, chunkIndex, totalChunks, text, speaker
   );
 }
 
-self.addEventListener('message', async (e) => {
-  const { type, data } = e.data || {};
-  try {
-    switch (type) {
-      case 'load':
-        await loadEngine(data?.tier || 'hd');
-        break;
-      case 'encode_speaker':
-        await encodeSpeaker(data);
-        break;
-      case 'evict_speaker':
-        if (data?.id) {
-          speakerCache.delete(`hd:${data.id}`);
-          speakerCache.delete(`fast:${data.id}`);
-        }
-        break;
-      case 'generate_chunk':
-        await generateChunk(data);
-        break;
-      default:
-        self.postMessage({ type: 'error', data: { message: `Unknown worker message: ${type}` } });
-    }
-  } catch (err) {
-    self.postMessage({
-      type: 'error',
-      data: { message: err?.message || String(err), requestId: data?.requestId },
-    });
+let workerQueue = Promise.resolve();
+
+function formatWorkerError(err) {
+  if (typeof err === 'number' || (typeof err === 'string' && /^\d+$/.test(err.trim()))) {
+    return 'Browser WASM memory limit reached — try a shorter voice clip (10–20s) or switch to Fast (18M).';
   }
+  const msg = err?.message || String(err);
+  if (/^\d+$/.test(msg.trim())) {
+    return 'Browser WASM memory limit reached — try a shorter voice clip (10–20s) or switch to Fast (18M).';
+  }
+  return msg;
+}
+
+self.addEventListener('message', (e) => {
+  const { type, data } = e.data || {};
+  if (type === 'evict_speaker') {
+    if (data?.id) {
+      speakerCache.delete(`hd:${data.id}`);
+      speakerCache.delete(`fast:${data.id}`);
+    }
+    return;
+  }
+
+  workerQueue = workerQueue.then(async () => {
+    try {
+      switch (type) {
+        case 'load':
+          await loadEngine(data?.tier || 'hd');
+          break;
+        case 'encode_speaker':
+          await encodeSpeaker(data);
+          break;
+        case 'generate_chunk':
+          await generateChunk(data);
+          break;
+        default:
+          self.postMessage({ type: 'error', data: { message: `Unknown worker message: ${type}` } });
+      }
+    } catch (err) {
+      self.postMessage({
+        type: 'error',
+        data: { message: formatWorkerError(err), requestId: data?.requestId },
+      });
+    }
+  });
 });
