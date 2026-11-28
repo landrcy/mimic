@@ -1,16 +1,18 @@
 /* ==========================================================================
-   audio.js — Studio Audio Utilities: 24 kHz Resampling, Trim/Normalize,
+   audio.js — Studio Audio Utilities: 80 Hz Rumble High-Pass Filter, Gentle
+   Noise Gate, 24 kHz Resampling, Loudness Leveling, Multi-Take Merging,
    Pitch/Speed Post-Processing, WAV Encoding, & Smart Sentence Chunking
    ========================================================================== */
 
 export const SAMPLE_RATE = 24000;
-const MAX_REF_SECONDS = 20;
+export const MAX_REF_SECONDS = 45;
 
 /**
  * Decode any Blob/ArrayBuffer (mic recording or uploaded file) to 24 kHz mono Float32Array,
- * trim leading/trailing silence, normalize peak level cleanly, and cap at 20s for Chatterbox.
+ * apply studio mic pre-cleaning (80 Hz high-pass rumble filter + gentle noise gate + RMS/peak leveling),
+ * trim leading/trailing silence, and cap cleanly at 45s.
  */
-export async function decodeTo24kMono(blobOrBuffer) {
+export async function decodeTo24kMono(blobOrBuffer, { studioClean = true } = {}) {
   const arrayBuf = blobOrBuffer instanceof ArrayBuffer
     ? blobOrBuffer
     : await blobOrBuffer.arrayBuffer();
@@ -29,18 +31,76 @@ export async function decodeTo24kMono(blobOrBuffer) {
 
   const src = offline.createBufferSource();
   src.buffer = decoded;
-  src.connect(offline.destination);
-  src.start(0);
 
+  if (studioClean) {
+    // 1. 80 Hz high-pass filter removes low-end room rumble, desk thumps, and mic plosive sub-bass
+    const hp = offline.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 80;
+    hp.Q.value = 0.707;
+
+    // 2. Gentle presence shelf (+1.5 dB around 3.2 kHz) for crisp consonant articulation
+    const presence = offline.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 3200;
+    presence.Q.value = 1.0;
+    presence.gain.value = 1.5;
+
+    src.connect(hp);
+    hp.connect(presence);
+    presence.connect(offline.destination);
+  } else {
+    src.connect(offline.destination);
+  }
+
+  src.start(0);
   const rendered = await offline.startRendering();
-  const raw = rendered.getChannelData(0);
-  const trimmed = trimSilence(raw, SAMPLE_RATE);
-  const normalized = normalizeAudio(trimmed, 0.92);
+  let samples = rendered.getChannelData(0);
+
+  if (studioClean) {
+    samples = applyGentleNoiseGate(samples, SAMPLE_RATE);
+  }
+  const trimmed = trimSilence(samples, SAMPLE_RATE);
+  const leveled = levelStudioAudio(trimmed, 0.16, 0.92);
 
   return {
-    pcm: normalized,
-    duration: normalized.length / SAMPLE_RATE,
+    pcm: leveled,
+    duration: leveled.length / SAMPLE_RATE,
   };
+}
+
+/**
+ * Smooth frame-based noise gate that attenuates quiet laptop fan hiss between spoken words
+ * without clipping soft consonants or breaths.
+ */
+function applyGentleNoiseGate(samples, sr) {
+  const win = Math.floor(sr * 0.02); // 20ms windows
+  const out = new Float32Array(samples.length);
+  // Estimate noise floor from quietest 15% of windows
+  const energies = [];
+  for (let i = 0; i < samples.length; i += win) {
+    const end = Math.min(samples.length, i + win);
+    let sum = 0;
+    for (let j = i; j < end; j++) sum += samples[j] * samples[j];
+    energies.push(Math.sqrt(sum / Math.max(1, end - i)));
+  }
+  const sorted = energies.slice().sort((a, b) => a - b);
+  const floor = sorted[Math.floor(sorted.length * 0.15)] || 0.002;
+  const thresh = Math.min(0.022, Math.max(0.005, floor * 2.2));
+
+  let gain = 1.0;
+  let wIdx = 0;
+  for (let i = 0; i < samples.length; i++) {
+    if (i % win === 0) {
+      wIdx = Math.min(energies.length - 1, (i / win) | 0);
+    }
+    const target = energies[wIdx] < thresh ? 0.18 : 1.0;
+    // Fast attack, smooth release
+    const alpha = target > gain ? 0.015 : 0.0018;
+    gain += (target - gain) * alpha;
+    out[i] = samples[i] * gain;
+  }
+  return out;
 }
 
 function trimSilence(samples, sr) {
@@ -56,14 +116,24 @@ function trimSilence(samples, sr) {
   return samples.slice(start, end);
 }
 
-function normalizeAudio(samples, targetPeak = 0.92) {
+/**
+ * RMS loudness leveling with soft peak protection so voice conditioning is consistent & rich.
+ */
+function levelStudioAudio(samples, targetRms = 0.16, maxPeak = 0.92) {
+  let sumSq = 0;
   let peak = 0;
   for (let i = 0; i < samples.length; i++) {
-    const a = Math.abs(samples[i]);
+    const s = samples[i];
+    sumSq += s * s;
+    const a = Math.abs(s);
     if (a > peak) peak = a;
   }
-  if (peak < 1e-4) return new Float32Array(samples);
-  const gain = Math.min(4.0, targetPeak / peak);
+  const rms = Math.sqrt(sumSq / Math.max(1, samples.length));
+  if (rms < 1e-4 || peak < 1e-4) return new Float32Array(samples);
+
+  const rmsGain = targetRms / rms;
+  const peakGain = maxPeak / peak;
+  const gain = Math.min(4.5, rmsGain, peakGain);
   const out = new Float32Array(samples.length);
   for (let i = 0; i < samples.length; i++) {
     out[i] = Math.max(-1, Math.min(1, samples[i] * gain));
@@ -71,10 +141,6 @@ function normalizeAudio(samples, targetPeak = 0.92) {
   return out;
 }
 
-/**
- * Apply Speed (0.75..1.35) and Pitch (-6..+6 semitones) smoothly into a new 24 kHz Float32Array.
- * Uses clean offline resampling when pitch/speed deviate from neutral.
- */
 export async function processSpeechPCM(pcm, { speed = 1.0, pitchSemitones = 0 } = {}) {
   const rate = Math.max(0.5, Math.min(2.0, speed * Math.pow(2, pitchSemitones / 12)));
   if (Math.abs(rate - 1.0) < 0.005) return pcm;
@@ -94,23 +160,23 @@ export async function processSpeechPCM(pcm, { speed = 1.0, pitchSemitones = 0 } 
   return new Float32Array(rendered.getChannelData(0));
 }
 
-export function concatPCMWithPauses(chunks, pauseSec = 0.16) {
+export function concatPCMWithPauses(chunks, pauseSec = 0.16, maxSeconds = null) {
   if (!chunks.length) return new Float32Array(0);
   const pauseSamples = Math.round(pauseSec * SAMPLE_RATE);
-  const totalLen = chunks.reduce((s, c) => s + c.length, 0) + pauseSamples * Math.max(0, chunks.length - 1);
+  let totalLen = chunks.reduce((s, c) => s + c.length, 0) + pauseSamples * Math.max(0, chunks.length - 1);
+  if (maxSeconds) totalLen = Math.min(totalLen, Math.floor(maxSeconds * SAMPLE_RATE));
+
   const out = new Float32Array(totalLen);
   let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    out.set(chunks[i], offset);
-    offset += chunks[i].length;
+  for (let i = 0; i < chunks.length && offset < totalLen; i++) {
+    const sliceLen = Math.min(chunks[i].length, totalLen - offset);
+    out.set(chunks[i].subarray(0, sliceLen), offset);
+    offset += sliceLen;
     if (i < chunks.length - 1) offset += pauseSamples;
   }
   return out;
 }
 
-/**
- * Encode mono 24 kHz Float32Array to standard 16-bit PCM .WAV Blob.
- */
 export function encodeWAV(float32Array, sampleRate = SAMPLE_RATE) {
   const numChannels = 1;
   const bitsPerSample = 16;
@@ -147,9 +213,6 @@ export function encodeWAV(float32Array, sampleRate = SAMPLE_RATE) {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-/**
- * Split long paragraphs into natural <= 190-char chunks along sentence boundaries.
- */
 export function chunkText(rawText, maxChars = 190) {
   const cleaned = (rawText || '').replace(/\s+/g, ' ').trim();
   if (!cleaned) return [];
@@ -167,7 +230,6 @@ export function chunkText(rawText, maxChars = 190) {
       if (s.length <= maxChars) {
         current = s;
       } else {
-        // Hard-wrap an extra-long sentence on word boundaries
         const words = s.split(' ');
         let part = '';
         for (const w of words) {

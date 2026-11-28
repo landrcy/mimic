@@ -1,13 +1,14 @@
 /* ==========================================================================
-   app.js — MIMIC Main Studio Controller
-   Orchestrates guided mic recording, file upload, live oscilloscope & VU meter,
-   IndexedDB voice profiles, Chatterbox ONNX Web Worker, pitch/speed rendering,
-   playback monitor, history, and .WAV export.
+   app.js — MIMIC Main Studio Controller (Studio HD 100M + Fast 18M)
+   Supports multi-take 15–36s voice capture (including numbers & expressive
+   scripts), studio mic pre-cleaning, Clarity LSD flow steps, IndexedDB voice
+   profiles, playback monitor, history, and .WAV export.
    ========================================================================== */
 
 import { listVoices, saveVoice, deleteVoice } from './db.js';
 import {
   SAMPLE_RATE,
+  MAX_REF_SECONDS,
   decodeTo24kMono,
   processSpeechPCM,
   concatPCMWithPauses,
@@ -17,19 +18,33 @@ import {
 } from './audio.js';
 
 const GUIDED_SCRIPTS = [
-  'The quick brown fox jumps over the lazy dog while five boxing wizards jump quickly. Bright crimson sparks drifted across the quiet midnight studio as she measured the gentle echo of every syllable.',
-  'Arthur baked fresh glazed pretzels before dawn, humming a mellow rhythm by the wooden window. Clear voices carry warmth, crisp consonants, and smooth vowels through every quiet pause.',
-  'When sunlight strikes raindrops in the air, they act as a prism and form a rainbow. Speak naturally at your normal pace so Mimic captures your true tone, pitch, and cadence.',
+  {
+    label: 'SCRIPT 1/4 · NATURAL VOICE',
+    text: 'Arthur baked fresh glazed pretzels before dawn, humming a mellow rhythm by the wooden window. Clear voices carry warmth, crisp consonants, and smooth vowels through every quiet pause.',
+  },
+  {
+    label: 'SCRIPT 2/4 · NUMBERS & CONSONANTS',
+    text: 'Zero, one, two, three, four, five, six, seven, eight, nine, ten. Twenty-four, sixty-seven, one hundred and eighty-nine, two thousand twenty-six. Crisp numbers and clear endings lock in your voice.',
+  },
+  {
+    label: 'SCRIPT 3/4 · EXPRESSIVE & QUESTIONS',
+    text: 'Wait, really? You actually built a voice cloner that runs right inside the browser?! That is genuinely awesome. Speak with a little natural energy, then slow down calmly at the very end.',
+  },
+  {
+    label: 'SCRIPT 4/4 · FULL PHONETICS',
+    text: 'The quick brown fox jumps over the lazy dog while five boxing wizards jump quickly. Bright crimson sparks drifted across the quiet midnight studio as she measured the gentle echo of every syllable.',
+  },
 ];
 
 const SAMPLE_PROMPTS = {
   intro: 'Hey, this is my cloned voice running completely inside the browser with Mimic. Pretty wild, right?',
+  numbers: 'Testing one, two, three! In twenty twenty-six, forty-two percent of people agreed that three hundred and sixty-five days fly by fast.',
   story: 'The rain tapped softly against the studio glass as the glowing waveform hummed to life in the dark.',
-  podcast: 'Welcome back to the show! Today we are testing a real neural voice clone that runs right on your own device with zero servers.',
-  twister: 'Peter Piper picked a peck of pickled peppers while selling seashells by the shimmering seashore.',
+  podcast: 'Welcome back to the show! Today we are testing a real neural voice clone running locally on your own device with zero servers.',
 };
 
 const els = {
+  tierBtns: [...document.querySelectorAll('.tier-btn[data-tier]')],
   enginePill: document.getElementById('engine-pill'),
   engineStatusText: document.getElementById('engine-status-text'),
   btnLoadEngine: document.getElementById('btn-load-engine'),
@@ -39,6 +54,8 @@ const els = {
   loadBar: document.getElementById('load-bar'),
   loadFile: document.getElementById('load-file'),
 
+  chkStudioClean: document.getElementById('chk-studio-clean'),
+  scriptLabel: document.getElementById('script-label'),
   scriptText: document.getElementById('script-text'),
   btnNextScript: document.getElementById('btn-next-script'),
   micTimer: document.getElementById('mic-timer'),
@@ -47,6 +64,9 @@ const els = {
   recBadge: document.getElementById('rec-badge'),
   scopeHint: document.getElementById('scope-hint'),
   vuFill: document.getElementById('vu-fill'),
+  takesBar: document.getElementById('takes-bar'),
+  takesChips: document.getElementById('takes-chips'),
+  btnClearTakes: document.getElementById('btn-clear-takes'),
   btnRecord: document.getElementById('btn-record'),
   btnRecordLabel: document.getElementById('btn-record-label'),
   fileUpload: document.getElementById('file-upload'),
@@ -64,6 +84,9 @@ const els = {
   chunkCount: document.getElementById('chunk-count'),
   sliderExag: document.getElementById('slider-exag'),
   valExag: document.getElementById('val-exag'),
+  clarityCard: document.getElementById('clarity-card'),
+  sliderClarity: document.getElementById('slider-clarity'),
+  valClarity: document.getElementById('val-clarity'),
   sliderSpeed: document.getElementById('slider-speed'),
   valSpeed: document.getElementById('val-speed'),
   sliderPitch: document.getElementById('slider-pitch'),
@@ -83,12 +106,13 @@ const els = {
 
 const state = {
   scriptIdx: 0,
+  selectedTier: 'hd', // 'hd' (100M Studio HD) | 'fast' (18M Fast)
+  loadedTier: null,
   engineState: 'idle', // idle | loading | ready | error
-  engineDevice: null,
   worker: null,
   workerResolvers: new Map(),
 
-  // Recording / draft clip
+  // Recording & multi-take draft builder
   isRecording: false,
   mediaRecorder: null,
   mediaStream: null,
@@ -98,6 +122,7 @@ const state = {
   recStartMs: 0,
   recTimerId: null,
   scopeRaf: null,
+  draftTakes: [], // [{ pcm: Float32Array, duration: number }]
   draftPCM: null,
   draftDuration: 0,
 
@@ -115,11 +140,11 @@ const state = {
 };
 
 /* ==========================================================================
-   Web Worker Client (Chatterbox ONNX)
+   Web Worker Client (Dual-Engine Pocket TTS ONNX)
    ========================================================================== */
 function ensureWorker() {
   if (state.worker) return state.worker;
-  const w = new Worker(new URL('./tts-worker.js?v=3', import.meta.url), { type: 'module' });
+  const w = new Worker(new URL('./tts-worker.js?v=4', import.meta.url), { type: 'module' });
   w.addEventListener('message', (e) => {
     const { type, data } = e.data || {};
     if (type === 'load:status') {
@@ -130,16 +155,16 @@ function ensureWorker() {
       els.loadBar.style.width = `${data.overallPercent}%`;
       els.loadFile.textContent = data.file;
       if (data.compiling) {
-        els.loadLabel.textContent = 'Initializing neural voice sessions…';
+        els.loadLabel.textContent = `Initializing ${state.selectedTier === 'hd' ? 'Studio HD 100M' : 'Fast 18M'} neural sessions…`;
       }
     } else if (type === 'load:complete') {
       state.engineState = 'ready';
-      state.engineDevice = data.device;
+      state.loadedTier = data.tier;
       els.loadBar.style.width = '100%';
       els.loadPercent.textContent = '100%';
       setTimeout(() => { els.loadBanner.hidden = true; }, 650);
-      setEngineUI('ready', `Ready · ${(data.device || 'WASM').toUpperCase()}`);
-      els.btnLoadEngine.textContent = 'Engine Loaded';
+      setEngineUI('ready', `Ready · ${data.tier === 'hd' ? 'HD 100M' : 'Fast 18M'}`);
+      els.btnLoadEngine.textContent = 'Loaded';
       els.btnLoadEngine.disabled = true;
       resolveWaiter('load', data);
     } else if (type === 'encode:complete') {
@@ -152,6 +177,7 @@ function ensureWorker() {
         state.engineState = 'error';
         setEngineUI('error', 'Load failed');
         els.btnLoadEngine.disabled = false;
+        els.btnLoadEngine.textContent = 'Retry Load';
         els.loadLabel.textContent = `Error: ${msg}`;
       }
       rejectAllWaiters(new Error(msg));
@@ -186,20 +212,41 @@ function setEngineUI(mode, text) {
 }
 
 async function loadEngineIfNeeded() {
-  if (state.engineState === 'ready') return;
+  if (state.engineState === 'ready' && state.loadedTier === state.selectedTier) return;
   if (state.engineState === 'loading') return waitFor('load');
+
   state.engineState = 'loading';
-  setEngineUI('loading', 'Loading AI…');
+  const isHD = state.selectedTier === 'hd';
+  setEngineUI('loading', isHD ? 'Loading HD…' : 'Loading 18M…');
   els.btnLoadEngine.disabled = true;
   els.loadBanner.hidden = false;
   els.loadPercent.textContent = '0%';
   els.loadBar.style.width = '2%';
-  els.loadFile.textContent = 'Connecting to Kyutai Pocket TTS 18M ONNX…';
+  els.loadFile.textContent = `Connecting to ${isHD ? 'Studio HD 100M (~159 MB)' : 'Fast 18M (~71 MB)'}…`;
 
   const w = ensureWorker();
   const p = waitFor('load');
-  w.postMessage({ type: 'load', data: {} });
+  w.postMessage({ type: 'load', data: { tier: state.selectedTier } });
   return p;
+}
+
+function selectTier(tier) {
+  if (state.isGenerating || state.engineState === 'loading') return;
+  state.selectedTier = tier;
+  els.tierBtns.forEach((b) => b.classList.toggle('is-active', b.dataset.tier === tier));
+  els.clarityCard.classList.toggle('is-dim', tier !== 'hd');
+  els.sliderClarity.disabled = tier !== 'hd';
+
+  if (state.loadedTier === tier) {
+    setEngineUI('ready', `Ready · ${tier === 'hd' ? 'HD 100M' : 'Fast 18M'}`);
+    els.btnLoadEngine.textContent = 'Loaded';
+    els.btnLoadEngine.disabled = true;
+  } else {
+    state.engineState = 'idle';
+    setEngineUI('idle', tier === 'hd' ? 'HD Idle' : 'Fast Idle');
+    els.btnLoadEngine.textContent = 'Load AI';
+    els.btnLoadEngine.disabled = false;
+  }
 }
 
 /* ==========================================================================
@@ -296,8 +343,52 @@ function startLiveScope() {
 }
 
 /* ==========================================================================
-   Microphone Recording & File Upload
+   Multi-Take Microphone Recording & Upload (Up to 36–45s!)
    ========================================================================== */
+function rebuildDraftFromTakes() {
+  if (!state.draftTakes.length) {
+    state.draftPCM = null;
+    state.draftDuration = 0;
+    els.takesBar.hidden = true;
+    els.saveBar.hidden = true;
+    els.btnPreviewRef.disabled = true;
+    els.btnRecordLabel.textContent = 'Record Take';
+    els.micTimer.textContent = '00:00';
+    els.scopeHint.textContent = 'Record 1–3 takes (15–36s total) for best accuracy';
+    drawIdleScope();
+    updateActiveVoiceChip();
+    return;
+  }
+
+  const merged = concatPCMWithPauses(
+    state.draftTakes.map((t) => t.pcm),
+    0.18,
+    MAX_REF_SECONDS
+  );
+  state.draftPCM = merged;
+  state.draftDuration = merged.length / SAMPLE_RATE;
+
+  els.takesBar.hidden = false;
+  els.takesChips.innerHTML = '';
+  state.draftTakes.forEach((tk, i) => {
+    const sp = document.createElement('span');
+    sp.className = 'take-pill';
+    sp.textContent = `Take ${i + 1} · ${tk.duration.toFixed(1)}s`;
+    els.takesChips.appendChild(sp);
+  });
+
+  els.micTimer.textContent = formatTime(state.draftDuration);
+  els.scopeHint.textContent = `${state.draftTakes.length} ${state.draftTakes.length === 1 ? 'take' : 'takes'} · ${state.draftDuration.toFixed(1)}s clean audio ready`;
+  drawStaticWaveform(els.boothScope, merged, '#38e8ff');
+  els.btnPreviewRef.disabled = false;
+  els.saveBar.hidden = false;
+  els.btnRecordLabel.textContent = state.draftDuration < 34 ? '+ Add Take' : 'Record Take';
+
+  // Evict live draft cache in worker so newly added takes re-encode cleanly!
+  if (state.worker) state.worker.postMessage({ type: 'evict_speaker', data: { id: 'draft-live' } });
+  updateActiveVoiceChip();
+}
+
 async function toggleRecording() {
   if (state.isRecording) {
     stopRecording();
@@ -338,14 +429,14 @@ async function toggleRecording() {
 
     els.scopeBox.classList.add('is-recording');
     els.recBadge.hidden = false;
-    els.scopeHint.textContent = 'Reading script clearly… click Stop when done';
+    els.scopeHint.textContent = 'Reading clearly… click Stop when done (up to 45s)';
     els.btnRecord.classList.add('is-recording');
     els.btnRecordLabel.textContent = 'Stop Recording';
 
     state.recTimerId = setInterval(() => {
       const elapsed = (Date.now() - state.recStartMs) / 1000;
       els.micTimer.textContent = formatTime(elapsed);
-      if (elapsed >= 20) stopRecording();
+      if (elapsed >= MAX_REF_SECONDS) stopRecording();
     }, 120);
 
     startLiveScope();
@@ -363,7 +454,7 @@ function stopRecording() {
   els.scopeBox.classList.remove('is-recording');
   els.recBadge.hidden = true;
   els.btnRecord.classList.remove('is-recording');
-  els.btnRecordLabel.textContent = 'Record Voice';
+  els.btnRecordLabel.textContent = 'Record Take';
 
   if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
     state.mediaRecorder.stop();
@@ -380,24 +471,25 @@ function stopRecording() {
 }
 
 async function ingestVoiceClip(blob, suggestedName = 'My Voice') {
-  els.scopeHint.textContent = 'Processing 24 kHz voice print…';
+  const studioClean = !!els.chkStudioClean.checked;
+  els.scopeHint.textContent = studioClean
+    ? 'Applying studio noise gate & 24 kHz leveling…'
+    : 'Processing 24 kHz voice print…';
+
   try {
-    const { pcm, duration } = await decodeTo24kMono(blob);
+    const { pcm, duration } = await decodeTo24kMono(blob, { studioClean });
     if (duration < 1.5) {
       els.scopeHint.textContent = 'Clip too short — record at least 4–15 seconds.';
       return;
     }
-    state.draftPCM = pcm;
-    state.draftDuration = duration;
-    els.micTimer.textContent = formatTime(duration);
-    els.scopeHint.textContent = `Captured ${duration.toFixed(1)}s clean voice sample`;
-    drawStaticWaveform(els.boothScope, pcm, '#38e8ff');
-    els.btnPreviewRef.disabled = false;
-    els.saveBar.hidden = false;
+    state.draftTakes.push({ pcm, duration });
     if (!els.voiceNameInput.value.trim()) {
       els.voiceNameInput.value = suggestedName;
     }
-    els.voiceNameInput.focus();
+    rebuildDraftFromTakes();
+    // Auto-advance guided script so adding Take 2 / Take 3 naturally gives you Numbers & Expressive scripts!
+    state.scriptIdx = (state.scriptIdx + 1) % GUIDED_SCRIPTS.length;
+    renderScript();
   } catch (err) {
     els.scopeHint.textContent = `Could not decode audio: ${err.message}`;
   }
@@ -432,7 +524,7 @@ function updateActiveVoiceChip() {
     els.activeVoiceName.textContent = `${active.name} (${active.duration.toFixed(1)}s)`;
   } else if (state.draftPCM) {
     els.activeVoiceChip.dataset.ready = 'true';
-    els.activeVoiceName.textContent = `Unsaved Recording (${state.draftDuration.toFixed(1)}s)`;
+    els.activeVoiceName.textContent = `Live Draft (${state.draftDuration.toFixed(1)}s)`;
   } else {
     els.activeVoiceChip.dataset.ready = 'false';
     els.activeVoiceName.textContent = 'No voice selected';
@@ -444,7 +536,7 @@ function renderVoiceList() {
   if (!state.voices.length) {
     const li = document.createElement('li');
     li.className = 'empty-note';
-    li.textContent = 'Record or upload your voice above to create your first voice profile.';
+    li.textContent = 'Record 1–3 takes (or upload a 15–36s clip) to build a high-accuracy voice profile.';
     els.voiceList.appendChild(li);
     return;
   }
@@ -452,10 +544,11 @@ function renderVoiceList() {
   for (const v of state.voices) {
     const li = document.createElement('li');
     li.className = 'voice-item' + (v.id === state.activeVoiceId ? ' is-active' : '');
+    const takesTxt = v.takes > 1 ? ` · ${v.takes} takes` : '';
     li.innerHTML = `
       <div class="voice-item-info">
         <span class="voice-item-name"></span>
-        <span class="voice-item-meta">${v.duration.toFixed(1)}s · 24 kHz mono</span>
+        <span class="voice-item-meta">${v.duration.toFixed(1)}s${takesTxt} · 24 kHz</span>
       </div>
       <div class="voice-item-btns">
         <button type="button" class="icon-btn" data-act="play" title="Play sample">▶</button>
@@ -492,11 +585,13 @@ async function handleSaveVoice() {
     name,
     createdAt: Date.now(),
     duration: state.draftDuration,
+    takes: state.draftTakes.length || 1,
     pcm: state.draftPCM,
   };
   await saveVoice(profile);
   els.voiceNameInput.value = '';
-  els.saveBar.hidden = true;
+  state.draftTakes = [];
+  rebuildDraftFromTakes();
   await refreshVoices();
   selectVoice(profile.id);
 }
@@ -507,9 +602,7 @@ async function handleSaveVoice() {
 function playPCM(pcm) {
   const wav = encodeWAV(pcm, SAMPLE_RATE);
   const url = URL.createObjectURL(wav);
-  if (state.playAudio) {
-    state.playAudio.pause();
-  }
+  if (state.playAudio) state.playAudio.pause();
   const audio = new Audio(url);
   audio.onended = () => URL.revokeObjectURL(url);
   state.playAudio = audio;
@@ -524,7 +617,6 @@ async function handleGenerate() {
     return;
   }
 
-  // Use selected saved voice, or fall back seamlessly to current unsaved draft recording!
   const activeVoice = state.voices.find((v) => v.id === state.activeVoiceId);
   const sourcePCM = activeVoice ? new Float32Array(activeVoice.pcm) : state.draftPCM;
   const speakerId = activeVoice ? activeVoice.id : 'draft-live';
@@ -542,16 +634,15 @@ async function handleGenerate() {
     await loadEngineIfNeeded();
     const w = ensureWorker();
 
-    // 1. Encode speaker embedding in worker (cached per speakerId)
     els.genStatus.textContent = 'Encoding your voice signature…';
     const pcmCopy = sourcePCM.buffer.slice(sourcePCM.byteOffset, sourcePCM.byteOffset + sourcePCM.byteLength);
     const encPromise = waitFor(`encode:${speakerId}`);
     w.postMessage({ type: 'encode_speaker', data: { id: speakerId, audioBuffer: pcmCopy } }, [pcmCopy]);
     await encPromise;
 
-    // 2. Chunk text & synthesize each sentence
     const chunks = chunkText(text, 190);
     const exag = parseFloat(els.sliderExag.value);
+    const lsdSteps = parseInt(els.sliderClarity.value, 10) || 4;
     const speed = parseFloat(els.sliderSpeed.value);
     const pitchSemitones = parseFloat(els.sliderPitch.value);
     const requestId = `req-${Date.now()}`;
@@ -569,13 +660,13 @@ async function handleGenerate() {
           text: chunks[i],
           speakerId,
           exaggeration: exag,
+          lsdSteps,
         },
       });
       const rawWave = await chunkPromise;
       generatedChunks.push(rawWave);
     }
 
-    // 3. Stitch chunks + apply Speed & Pitch sliders
     els.genStatus.textContent = 'Mastering 24 kHz output…';
     const stitched = concatPCMWithPauses(generatedChunks, 0.16);
     const mastered = await processSpeechPCM(stitched, { speed, pitchSemitones });
@@ -594,13 +685,11 @@ async function handleGenerate() {
     els.btnDownloadWav.disabled = false;
     els.genStatus.textContent = `Done (${dur.toFixed(1)}s)`;
 
-    // Auto-play fresh output
     playCurrentOutput();
 
-    // Add to session history
     state.history.unshift({
       text,
-      voiceName: activeVoice ? activeVoice.name : 'Live Recording',
+      voiceName: activeVoice ? activeVoice.name : 'Live Draft',
       duration: dur,
       blob: wavBlob,
     });
@@ -668,9 +757,12 @@ function renderHistory() {
   }
 }
 
-/* ==========================================================================
-   Wire Up Events & Initial Render
-   ========================================================================== */
+function renderScript() {
+  const sc = GUIDED_SCRIPTS[state.scriptIdx];
+  els.scriptLabel.textContent = sc.label;
+  els.scriptText.textContent = sc.text;
+}
+
 function updateTextStats() {
   const txt = els.ttsInput.value.trim();
   const chunks = chunkText(txt, 190);
@@ -679,15 +771,19 @@ function updateTextStats() {
 }
 
 function init() {
-  els.scriptText.textContent = GUIDED_SCRIPTS[0];
+  renderScript();
   drawIdleScope();
   drawStaticWaveform(els.outputWave, null);
   updateTextStats();
   refreshVoices();
 
+  els.tierBtns.forEach((btn) => {
+    btn.addEventListener('click', () => selectTier(btn.dataset.tier));
+  });
+
   els.btnNextScript.addEventListener('click', () => {
     state.scriptIdx = (state.scriptIdx + 1) % GUIDED_SCRIPTS.length;
-    els.scriptText.textContent = GUIDED_SCRIPTS[state.scriptIdx];
+    renderScript();
   });
 
   els.btnLoadEngine.addEventListener('click', () => {
@@ -701,8 +797,12 @@ function init() {
     if (!file) return;
     const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 24) || 'Uploaded Voice';
     await ingestVoiceClip(file, baseName);
-    updateActiveVoiceChip();
     e.target.value = '';
+  });
+
+  els.btnClearTakes.addEventListener('click', () => {
+    state.draftTakes = [];
+    rebuildDraftFromTakes();
   });
 
   els.btnPreviewRef.addEventListener('click', () => {
@@ -728,6 +828,9 @@ function init() {
 
   els.sliderExag.addEventListener('input', () => {
     els.valExag.textContent = parseFloat(els.sliderExag.value).toFixed(2);
+  });
+  els.sliderClarity.addEventListener('input', () => {
+    els.valClarity.textContent = els.sliderClarity.value;
   });
   els.sliderSpeed.addEventListener('input', () => {
     els.valSpeed.textContent = `${parseFloat(els.sliderSpeed.value).toFixed(2)}×`;

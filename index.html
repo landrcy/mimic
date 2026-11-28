@@ -4,13 +4,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>MIMIC</title>
-  <meta name="description" content="Record 15 seconds of your voice and generate natural text-to-speech in your own voice, 100% locally in your browser." />
+  <meta name="description" content="Record your voice and generate natural text-to-speech in your own voice, 100% locally in your browser." />
   <meta name="theme-color" content="#090a0d" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090a0d'/%3E%3Cpath d='M5 16h3l2.5-7 3 14 3.5-11 2.5 8 2-4h5.5' fill='none' stroke='%2338e8ff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/style.css?v=2" />
+  <link rel="stylesheet" href="css/style.css?v=4" />
 </head>
 <body>
   <div class="studio-shell">
@@ -27,20 +27,28 @@
       </div>
 
       <div class="engine-bar">
+        <div class="tier-toggle" role="group" aria-label="Voice model quality">
+          <button type="button" class="tier-btn is-active" data-tier="hd" title="100M params · ~159 MB · Highest voice accuracy">
+            Studio HD <span class="tier-meta">100M</span>
+          </button>
+          <button type="button" class="tier-btn" data-tier="fast" title="18M params · ~71 MB · Faster load & generation">
+            Fast <span class="tier-meta">18M</span>
+          </button>
+        </div>
         <div class="status-pill" id="engine-pill" data-state="idle">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="engine-status-text">Engine Idle</span>
         </div>
         <button type="button" class="btn btn-subtle btn-sm" id="btn-load-engine">
-          Load AI Engine
+          Load AI
         </button>
       </div>
     </header>
 
-    <!-- Model Download / Progress Banner (shown while loading Chatterbox ONNX) -->
+    <!-- Model Download / Progress Banner -->
     <div class="progress-banner" id="load-banner" hidden>
       <div class="progress-top">
-        <span id="load-label">Downloading Chatterbox ONNX neural weights (cached locally after first load)…</span>
+        <span id="load-label">Downloading Studio HD 100M neural weights (cached locally)…</span>
         <span class="mono" id="load-percent">0%</span>
       </div>
       <div class="progress-track">
@@ -58,13 +66,19 @@
             <span class="step-badge">01</span>
             <h2 class="panel-title" id="booth-heading">Voice Booth</h2>
           </div>
-          <span class="mono muted" id="mic-timer">00:00</span>
+          <div class="booth-head-right">
+            <label class="clean-toggle" title="Removes low-end mic rumble (<80 Hz), fan hiss, and levels loudness">
+              <input type="checkbox" id="chk-studio-clean" checked />
+              <span>Studio Clean</span>
+            </label>
+            <span class="mono muted" id="mic-timer">00:00</span>
+          </div>
         </div>
 
-        <!-- Guided Phonetic Script -->
+        <!-- Guided Phonetic Script (including Numbers & Expressive scripts!) -->
         <div class="script-card">
           <div class="script-head">
-            <span class="label-cap">READ ALOUD (~12–18 SEC)</span>
+            <span class="label-cap" id="script-label">SCRIPT 1/4 · NATURAL VOICE</span>
             <button type="button" class="link-btn" id="btn-next-script">Next script ↻</button>
           </div>
           <p class="script-text" id="script-text"></p>
@@ -75,18 +89,24 @@
           <canvas id="booth-scope" aria-label="Live microphone waveform"></canvas>
           <div class="scope-overlay">
             <span class="rec-badge" id="rec-badge" hidden>● REC</span>
-            <span class="mono scope-hint" id="scope-hint">Press Record or upload a 6–20s voice clip</span>
+            <span class="mono scope-hint" id="scope-hint">Record 1–3 takes (15–36s total) for best accuracy</span>
           </div>
           <div class="vu-rail" aria-hidden="true">
             <div class="vu-fill" id="vu-fill"></div>
           </div>
         </div>
 
+        <!-- Multi-Take Stack Bar (shown when 1+ takes captured) -->
+        <div class="takes-bar" id="takes-bar" hidden>
+          <div class="takes-chips" id="takes-chips"></div>
+          <button type="button" class="link-btn danger-link" id="btn-clear-takes">Clear takes</button>
+        </div>
+
         <!-- Booth Controls -->
         <div class="booth-actions">
           <button type="button" class="btn btn-record" id="btn-record">
             <span class="rec-dot" aria-hidden="true"></span>
-            <span id="btn-record-label">Record Voice</span>
+            <span id="btn-record-label">Record Take</span>
           </button>
 
           <label class="btn btn-subtle upload-btn" for="file-upload">
@@ -105,7 +125,7 @@
             type="text"
             id="voice-name-input"
             class="studio-input"
-            placeholder="Name this voice (e.g. Landry)"
+            placeholder="Name this voice (e.g. Landry HD)"
             maxlength="32"
             autocomplete="off"
           />
@@ -122,7 +142,7 @@
           </div>
           <ul class="voice-list" id="voice-list">
             <li class="empty-note" id="voices-empty">
-              Record or upload your voice above to create your first voice profile.
+              Record 1–3 takes (or upload a 15–36s clip) to build a high-accuracy voice profile.
             </li>
           </ul>
         </div>
@@ -144,9 +164,9 @@
         <!-- Quick Sample Prompt Chips -->
         <div class="prompt-chips" role="group" aria-label="Sample phrases">
           <button type="button" class="chip" data-sample="intro">Intro</button>
+          <button type="button" class="chip" data-sample="numbers">Numbers</button>
           <button type="button" class="chip" data-sample="story">Story</button>
           <button type="button" class="chip" data-sample="podcast">Podcast</button>
-          <button type="button" class="chip" data-sample="twister">Tongue Twister</button>
         </div>
 
         <!-- Textarea -->
@@ -158,19 +178,27 @@
             placeholder="Type anything you want your cloned voice to say…"
           >Hey, this is my cloned voice running completely inside the browser with Mimic. Pretty wild, right?</textarea>
           <div class="textarea-meta mono">
-            <span id="char-count">95 chars</span>
+            <span id="char-count">98 chars</span>
             <span id="chunk-count">1 chunk</span>
           </div>
         </div>
 
-        <!-- Studio Sliders: Expressiveness, Speed, Pitch -->
-        <div class="sliders-grid">
+        <!-- Precision Studio Sliders: Expressiveness, Clarity Steps, Speed, Pitch -->
+        <div class="sliders-grid sliders-4">
           <div class="slider-card">
             <div class="slider-head">
               <label for="slider-exag">Expressiveness</label>
-              <span class="mono" id="val-exag">0.50</span>
+              <span class="mono" id="val-exag">0.40</span>
             </div>
-            <input type="range" id="slider-exag" min="0" max="1.5" step="0.05" value="0.5" />
+            <input type="range" id="slider-exag" min="0" max="1.5" step="0.05" value="0.40" />
+          </div>
+
+          <div class="slider-card" id="clarity-card">
+            <div class="slider-head">
+              <label for="slider-clarity">Clarity Steps</label>
+              <span class="mono" id="val-clarity">4</span>
+            </div>
+            <input type="range" id="slider-clarity" min="1" max="6" step="1" value="4" />
           </div>
 
           <div class="slider-card">
@@ -228,11 +256,11 @@
 
     <!-- Footer -->
     <footer class="studio-footer">
-      <span>100% Private &amp; Local — Audio never leaves your browser. Powered by Kyutai Pocket TTS 18M ONNX.</span>
+      <span>100% Private &amp; Local — Audio never leaves your browser. Powered by Kyutai Pocket TTS ONNX (100M HD &amp; 18M Fast).</span>
       <a href="https://landrcy.github.io/" class="footer-home">← Back to LLC</a>
     </footer>
   </div>
 
-  <script type="module" src="js/app.js?v=3"></script>
+  <script type="module" src="js/app.js?v=4"></script>
 </body>
 </html>
