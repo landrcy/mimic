@@ -565,7 +565,7 @@ function renderVoiceList() {
       }
       e.stopPropagation();
       if (btn.dataset.act === 'play') {
-        playPCM(new Float32Array(v.pcm));
+        playPCM(new Float32Array(v.pcm), btn, '■');
       } else if (btn.dataset.act === 'del') {
         deleteVoice(v.id).then(() => {
           if (state.worker) state.worker.postMessage({ type: 'evict_speaker', data: { id: v.id } });
@@ -599,14 +599,41 @@ async function handleSaveVoice() {
 /* ==========================================================================
    Neural Speech Generation Pipeline
    ========================================================================== */
-function playPCM(pcm) {
+function stopPCM() {
+  if (state.playAudio) {
+    try { state.playAudio.pause(); } catch (_) {}
+    state.playAudio = null;
+  }
+  if (state.playUrl) {
+    URL.revokeObjectURL(state.playUrl);
+    state.playUrl = null;
+  }
+  if (state.playBtn) {
+    state.playBtn.textContent = state.playBtnOrig || '▶';
+    state.playBtn = null;
+    state.playBtnOrig = null;
+  }
+}
+
+function playPCM(pcm, triggerBtn = null, stopLabel = '■') {
+  if (triggerBtn && state.playBtn === triggerBtn && state.playAudio && !state.playAudio.paused) {
+    stopPCM();
+    return;
+  }
+  stopPCM();
   const wav = encodeWAV(pcm, SAMPLE_RATE);
   const url = URL.createObjectURL(wav);
-  if (state.playAudio) state.playAudio.pause();
   const audio = new Audio(url);
-  audio.onended = () => URL.revokeObjectURL(url);
   state.playAudio = audio;
-  audio.play().catch(() => {});
+  state.playUrl = url;
+  if (triggerBtn) {
+    state.playBtn = triggerBtn;
+    state.playBtnOrig = triggerBtn.textContent;
+    triggerBtn.textContent = stopLabel;
+  }
+  audio.onended = stopPCM;
+  audio.onerror = stopPCM;
+  audio.play().catch(stopPCM);
 }
 
 async function handleGenerate() {
@@ -806,7 +833,7 @@ function init() {
   });
 
   els.btnPreviewRef.addEventListener('click', () => {
-    if (state.draftPCM) playPCM(state.draftPCM);
+    if (state.draftPCM) playPCM(state.draftPCM, els.btnPreviewRef, '■ Stop');
   });
 
   els.btnSaveVoice.addEventListener('click', handleSaveVoice);
