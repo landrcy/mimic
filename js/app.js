@@ -119,7 +119,7 @@ const state = {
    ========================================================================== */
 function ensureWorker() {
   if (state.worker) return state.worker;
-  const w = new Worker(new URL('./tts-worker.js', import.meta.url), { type: 'module' });
+  const w = new Worker(new URL('./tts-worker.js?v=3', import.meta.url), { type: 'module' });
   w.addEventListener('message', (e) => {
     const { type, data } = e.data || {};
     if (type === 'load:status') {
@@ -128,7 +128,10 @@ function ensureWorker() {
       els.loadBanner.hidden = false;
       els.loadPercent.textContent = `${data.overallPercent}%`;
       els.loadBar.style.width = `${data.overallPercent}%`;
-      els.loadFile.textContent = `${data.file} (${data.filePercent}%)`;
+      els.loadFile.textContent = data.file;
+      if (data.compiling) {
+        els.loadLabel.textContent = 'Initializing neural voice sessions…';
+      }
     } else if (type === 'load:complete') {
       state.engineState = 'ready';
       state.engineDevice = data.device;
@@ -191,7 +194,7 @@ async function loadEngineIfNeeded() {
   els.loadBanner.hidden = false;
   els.loadPercent.textContent = '0%';
   els.loadBar.style.width = '2%';
-  els.loadFile.textContent = 'Connecting to onnx-community/chatterbox-ONNX…';
+  els.loadFile.textContent = 'Connecting to Kyutai Pocket TTS 18M ONNX…';
 
   const w = ensureWorker();
   const p = waitFor('load');
